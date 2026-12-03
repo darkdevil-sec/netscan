@@ -2,6 +2,7 @@
 import errno
 import ipaddress
 import os
+import platform
 import re
 import shutil
 import socket
@@ -20,6 +21,23 @@ RESET = "\033[0m"
 BOLD = "\033[1m"
 
 ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
+COMMON_DISCOVERY_PORTS = (
+    22,
+    53,
+    80,
+    135,
+    139,
+    443,
+    445,
+    554,
+    5353,
+    7100,
+    8008,
+    8080,
+    8443,
+    9100,
+    62078,
+)
 
 
 def strip_ansi(text: str) -> str:
@@ -97,7 +115,6 @@ def load_system_oui_map() -> dict:
           line = line.strip()
           if not line or line.startswith("#"):
             continue
-          # nmap-mac-prefixes format: AABBCC Vendor Name
           m_nmap = re.match(r"^([0-9A-Fa-f]{6})\s+(.+)$", line)
           if m_nmap:
             raw_hex = m_nmap.group(1).upper()
@@ -107,7 +124,6 @@ def load_system_oui_map() -> dict:
               oui_map[prefix] = vendor_name
             continue
 
-          # Standard AA:BB:CC or AA-BB-CC format
           m_std = re.match(
               r"^([0-9A-Fa-f]{2}[:\-][0-9A-Fa-f]{2}[:\-][0-9A-Fa-f]{2})\s+(.+)$",
               line,
@@ -271,6 +287,76 @@ def get_system_arp():
   return arp_table
 
 
+def run_external_arp_scan(target_prefix: str, local_map: dict) -> dict:
+  """Uses arp-scan if installed to discover local MACs directly."""
+  found = {}
+  if not shutil.which("arp-scan"):
+    return found
+
+  iface = None
+  for _, info in local_map.items():
+    if info.get("iface") and info["iface"] != "local":
+      iface = info["iface"]
+      break
+
+  cmd = ["arp-scan"]
+  if iface:
+    cmd += ["--interface", iface]
+  cmd.append(f"{target_prefix}.0/24")
+
+  try:
+    out = subprocess.check_output(
+        cmd,
+        stderr=subprocess.DEVNULL,
+        text=True,
+        timeout=8.0,
+    )
+    for line in out.splitlines():
+      m = re.match(r"^([0-9]{1,3}(?:\.[0-9]{1,3}){3})\s+([0-9a-fA-F:]{17})\b", line.strip())
+      if m:
+        found[m.group(1)] = m.group(2).lower()
+  except (OSError, subprocess.SubprocessError):
+    pass
+  return found
+
+
+def discovery_wakeup(ip_str: str, timeout: float = 0.6) -> bool:
+  """Sends UDP, common TCP port probes, and ping to trigger ARP & host presence."""
+  for udp_port in (5353, 1900, 137):
+    try:
+      with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as udp_sock:
+        udp_sock.settimeout(min(timeout, 0.3))
+        udp_sock.sendto(b"\x00", (ip_str, udp_port))
+    except OSError:
+      pass
+
+  for p in COMMON_DISCOVERY_PORTS:
+    try:
+      with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as tcp_sock:
+        tcp_sock.settimeout(min(timeout, 0.35))
+        rc = tcp_sock.connect_ex((ip_str, p))
+        if rc in (0, errno.ECONNREFUSED):
+          return True
+    except OSError:
+      pass
+
+  ping_cmd = (
+      ["ping", "-n", "1", "-w", "1", ip_str]
+      if platform.system().lower() == "windows"
+      else ["ping", "-c", "1", "-W", "1", ip_str]
+  )
+  try:
+    proc = subprocess.run(
+        ping_cmd,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        timeout=1.5,
+    )
+    return proc.returncode == 0
+  except (OSError, subprocess.SubprocessError):
+    return False
+
+
 def resolve_device_name(
     ip_str: str, is_local: bool, gateway_ip: str, banner: str = ""
 ) -> str:
@@ -281,7 +367,6 @@ def resolve_device_name(
     except OSError:
       return "localhost"
 
-  # 1. Reverse DNS / local resolver
   try:
     name, _, _ = socket.gethostbyaddr(ip_str)
     if name and name != ip_str:
@@ -289,7 +374,6 @@ def resolve_device_name(
   except OSError:
     pass
 
-  # 2. mDNS via avahi-resolve if available
   if shutil.which("avahi-resolve"):
     try:
       out = subprocess.check_output(
@@ -305,7 +389,6 @@ def resolve_device_name(
     except (OSError, subprocess.SubprocessError):
       pass
 
-  # 3. NetBIOS lookup if nmblookup is installed
   if shutil.which("nmblookup"):
     try:
       out = subprocess.check_output(
@@ -322,7 +405,6 @@ def resolve_device_name(
     except (OSError, subprocess.SubprocessError):
       pass
 
-  # 4. Gateway / service hint fallback
   if gateway_ip and ip_str == gateway_ip:
     return "Default Gateway (Router)"
 
@@ -332,7 +414,7 @@ def resolve_device_name(
   return "Unpublished (No mDNS/DNS/NetBIOS)"
 
 
-def ssh_probe(ip_str, port=22, username="darkdevil", timeout=0.6):
+def ssh_probe(ip_str, port=22, username="darkdevil", timeout=2.0, retries=3):
   result = {
       "ip": ip_str,
       "port": port,
@@ -341,60 +423,69 @@ def ssh_probe(ip_str, port=22, username="darkdevil", timeout=0.6):
       "status": "unknown",
       "response": "",
       "banner": "",
+      "attempts": 0,
   }
 
-  try:
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-      sock.settimeout(timeout)
-      sock.connect((ip_str, port))
+  client_banner = f"SSH-2.0-CyberGhost_{username}\r\n".encode("utf-8")
 
-      banner = ""
-      try:
-        data = sock.recv(256)
-        banner = data.decode("utf-8", errors="ignore").strip()
-      except socket.timeout:
+  for attempt in range(1, retries + 1):
+    result["attempts"] = attempt
+    try:
+      with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.settimeout(timeout)
+        sock.connect((ip_str, port))
+
         banner = ""
+        try:
+          data = sock.recv(256)
+          banner = data.decode("utf-8", errors="ignore").strip()
+        except socket.timeout:
+          banner = ""
 
-      client_banner = f"SSH-2.0-CyberGhost_{username}\r\n".encode("utf-8")
-      try:
-        sock.sendall(client_banner)
-      except OSError:
-        pass
+        try:
+          sock.sendall(client_banner)
+        except OSError:
+          pass
 
+        result["active"] = True
+        result["status"] = "SSH OPEN"
+        result["banner"] = banner
+        result["response"] = (
+            f"{banner if banner else f'Port {port} open'} (try {attempt}/{retries})"
+        )
+        return result
+
+    except ConnectionRefusedError:
       result["active"] = True
-      result["status"] = "SSH OPEN"
-      result["banner"] = banner
-      result["response"] = banner if banner else f"Port {port} open"
+      result["status"] = "CONN REFUSED"
+      result["response"] = (
+          f"Refused :{port} (user={username}, try {attempt}/{retries})"
+      )
       return result
 
-  except ConnectionRefusedError:
-    result["active"] = True
-    result["status"] = "CONN REFUSED"
-    result["response"] = f"Refused :{port} (user={username})"
-    return result
+    except socket.timeout:
+      result["active"] = False
+      result["status"] = "TIMEOUT"
+      result["response"] = (
+          f"Timeout :{port} after {timeout}s (user={username}, tries={attempt}/{retries})"
+      )
 
-  except socket.timeout:
-    result["active"] = False
-    result["status"] = "TIMEOUT"
-    result["response"] = f"Timeout :{port} (user={username})"
-    return result
+    except OSError as exc:
+      err_no = getattr(exc, "errno", None)
+      err_str = str(exc)
+      result["active"] = False
+      if err_no == errno.EHOSTUNREACH or "No route to host" in err_str:
+        result["status"] = "NO ROUTE"
+      elif err_no == errno.ENETUNREACH or "Network is unreachable" in err_str:
+        result["status"] = "NET UNREACHABLE"
+      else:
+        result["status"] = "SOCKET ERROR"
+      result["response"] = f"{err_str} (tries={attempt}/{retries})"
 
-  except OSError as exc:
-    err_no = getattr(exc, "errno", None)
-    err_str = str(exc)
-    if err_no == errno.EHOSTUNREACH or "No route to host" in err_str:
-      result["active"] = False
-      result["status"] = "NO ROUTE"
-      result["response"] = err_str
-    elif err_no == errno.ENETUNREACH or "Network is unreachable" in err_str:
-      result["active"] = False
-      result["status"] = "NET UNREACHABLE"
-      result["response"] = err_str
-    else:
-      result["active"] = False
-      result["status"] = "SOCKET ERROR"
-      result["response"] = err_str
-    return result
+    if attempt < retries:
+      time.sleep(0.05)
+
+  return result
 
 
 def build_hosts(target_prefix, start_idx, end_idx):
@@ -463,6 +554,12 @@ def main():
   local_map = get_local_interfaces()
   gateway_ip, base_prefix = get_auto_gateway(local_map)
 
+  if local_map:
+    iface_summary = ", ".join(
+        f"{ip} ({info['iface']})" for ip, info in local_map.items()
+    )
+    print(f"{CYAN}[i] Local interfaces: {iface_summary}{RESET}")
+
   try:
     target_prefix = input(
         f"{BOLD}{MAGENTA}[?] Enter network base prefix [{base_prefix}]: {RESET}"
@@ -480,6 +577,11 @@ def main():
     ).strip()
     port = int(port_input) if port_input else 22
 
+    timeout_input = input(
+        f"{BOLD}{MAGENTA}[?] Enter probe timeout in seconds [2.0]: {RESET}"
+    ).strip()
+    timeout = float(timeout_input) if timeout_input else 2.0
+
     start_input = input(
         f"{BOLD}{MAGENTA}[?] Enter start host index (1-254, default 1): {RESET}"
     ).strip()
@@ -495,6 +597,7 @@ def main():
   except ValueError:
     username = "darkdevil"
     port = 22
+    timeout = 2.0
     start_idx, end_idx = 1, 254
 
   hosts = build_hosts(target_prefix, start_idx, end_idx)
@@ -503,33 +606,50 @@ def main():
     sys.exit(1)
 
   print(
-      f"\n{GREEN}[*]{RESET} Sending SSH probes ({username}@<IP>:{port}) across"
-      f" {len(hosts)} targets..."
+      f"\n{GREEN}[*]{RESET} Running host discovery + up to 3 SSH probes"
+      f" ({username}@<IP>:{port}, timeout={timeout}s) across {len(hosts)}"
+      " targets..."
   )
 
   start_time = time.time()
   responses = []
+  wakeup_hits = {}
+
+  ext_arp = run_external_arp_scan(target_prefix, local_map)
 
   with ThreadPoolExecutor(max_workers=128) as executor:
-    futures = {
-        executor.submit(ssh_probe, ip_str, port, username): ip_str
+    ssh_futures = {
+        executor.submit(ssh_probe, ip_str, port, username, timeout, 3): ip_str
         for ip_str in hosts
     }
+    wakeup_futures = {
+        executor.submit(discovery_wakeup, ip_str, min(timeout, 0.8)): ip_str
+        for ip_str in hosts
+    }
+
+    for future in as_completed(wakeup_futures):
+      ip_str = wakeup_futures[future]
+      try:
+        wakeup_hits[ip_str] = future.result()
+      except Exception:
+        wakeup_hits[ip_str] = False
+
     completed = 0
     total = len(hosts)
-    for future in as_completed(futures):
+    for future in as_completed(ssh_futures):
       completed += 1
       responses.append(future.result())
       if completed % 25 == 0 or completed == total:
         sys.stdout.write(
-            f"\r{YELLOW}[*] SSH probing progress: {completed}/{total} IPs"
+            f"\r{YELLOW}[*] Probing progress: {completed}/{total} IPs"
             f" checked...{RESET}"
         )
         sys.stdout.flush()
 
   print()
-  time.sleep(0.2)
+  time.sleep(0.3)
   arp_data = get_system_arp()
+  arp_data.update(ext_arp)
 
   responses.sort(key=lambda r: tuple(int(octet) for octet in r["ip"].split(".")))
 
@@ -538,20 +658,29 @@ def main():
     ip_str = item["ip"]
     is_local = ip_str in local_map
     local_info = local_map.get(ip_str, {})
+    mac = local_info.get("mac", "N/A") if is_local else arp_data.get(ip_str, "N/A")
+    woke = wakeup_hits.get(ip_str, False)
 
     if is_local:
-      mac = local_info.get("mac", "N/A")
       iface = local_info.get("iface", "local")
       status_label = f"THIS DEVICE ({iface})"
       status_color = YELLOW
       is_active = True
+    elif item["active"]:
+      status_label = item["status"]
+      status_color = GREEN
+      is_active = True
+    elif mac != "N/A" or woke:
+      status_label = "ARP ACTIVE" if mac != "N/A" else "HOST REACHABLE"
+      status_color = CYAN
+      is_active = True
     else:
-      mac = arp_data.get(ip_str, "N/A")
-      is_active = item["active"] or (mac != "N/A")
-      status_color = GREEN if item["active"] else CYAN
-      status_label = item["status"] if item["active"] else "ARP ACTIVE"
+      is_active = False
 
     if is_active:
+      resp_text = item["response"]
+      if not item["active"] and woke:
+        resp_text = f"Reachable via discovery/ping ({item['response']})"
       vendor = get_vendor(mac) if mac != "N/A" else "Local Loopback/Interface"
       device_name = resolve_device_name(
           ip_str,
@@ -565,7 +694,7 @@ def main():
           "mac": mac,
           "status": status_label,
           "status_color": status_color,
-          "response": item["response"],
+          "response": resp_text,
           "vendor": vendor if vendor else "Unknown",
       })
 
